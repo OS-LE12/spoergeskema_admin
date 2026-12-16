@@ -9,7 +9,7 @@ var CL_OK=/^https?:\/\/[^\/]+/.test(CL_API);
 var CL_ASSET=window.QS_ASSET||'';
 var CL_SES='qs_cloud_session',CL_LACC='qs_cloud_account',CL_INV='qs_cloud_invite';
 var CL_PART=700000,CL_PUBW=1120,CL_REQ=1500000,CL_MAXW=25;
-var clUser=null,clAcc=null,clAccs=[],clSys=false,clSaved={},clBlobOk={},clBlobCache={},clImgHash={},clPubImg={},clMembers=[],clLegacyRep='',clResetCode='',clResetEmail='';
+var clUser=null,clAcc=null,clAccs=[],clSys=false,clOv=null,clEmpty=false,clSaved={},clBlobOk={},clBlobCache={},clImgHash={},clPubImg={},clMembers=[],clLegacyRep='',clResetCode='',clResetEmail='';
 ghConfig=null;
 CARD_FONT_URL=CL_ASSET+'skabeloner/SpaceGrotesk-SemiBold.ttf';
 TPL_MANIFEST=CL_ASSET+'skabeloner/skabeloner.json';
@@ -31,6 +31,7 @@ var CL_MSG={
   INVITE_EMAIL:'Invitationen er sendt til en anden e-mail.',
   RESET_GONE:'Linket er ugyldigt eller udl\u00f8bet. Bed om et nyt.',
   NO_USER:'Der findes ingen bruger med den e-mail.',
+  BAD_USER:'Den bruger kan ikke slettes.',
   BAD_EMAIL:'Ugyldig e-mailadresse.',
   SESSION:'Du er blevet logget ud. Log ind igen.',
   DENIED:'Ingen adgang.',
@@ -214,6 +215,8 @@ ghPull=async function(silent){
     clSaved={};
     for(var j=0;j<list.length;j++)clSaved[list[j].id]=JSON.stringify(await clSurveyDoc(list[j],[],[]));
     var fresh=!list.length;
+    clEmpty=fresh&&!!clAcc.only;
+    if(clEmpty)throw new Error('Sp\u00f8rgeskemaet, du var inviteret til, findes ikke l\u00e6ngere.');
     if(fresh)list=[clNewSurvey()];
     surveys=list;responses=rs;
     fixSlugs();useSurvey(activeId);
@@ -263,7 +266,13 @@ autoSave=function(){
 };
 saveAll=function(){ghSave();updateBadge()};
 
+// on an account where the user only has access to single surveys, new surveys are made in the user's own account
+function clOnlyMsg(what){alert('P\u00e5 kontoen \u201c'+(clAcc.name||'')+'\u201d har du kun adgang til de sp\u00f8rgeskemaer, du er inviteret til. '+what)}
+var clOrigOpenNew=openNewSurvey,clOrigDup=dupSurvey;
+openNewSurvey=function(){if(clAcc&&clAcc.only){clOnlyMsg('Skift til din egen konto for at oprette nye.');return}clOrigOpenNew()};
+dupSurvey=function(id){if(clAcc&&clAcc.only){clOnlyMsg('Skift til din egen konto for at oprette nye.');return}clOrigDup(id)};
 delSurvey=async function(id){
+  if(clAcc&&clAcc.only){clOnlyMsg('Kun kontoens ejer kan slette dem.');return}
   if(surveys.length<2){alert('Der skal mindst v\u00e6re \u00e9t sp\u00f8rgeskema.');return}
   var sv=surveys.find(function(x){return x.id===id});if(!sv)return;
   var mine=myResponses(id),live=!!(sv.deploy&&sv.deploy.at);
@@ -281,6 +290,19 @@ delSurvey=async function(id){
     }
     await clCommit(w);
   }catch(e){toast('Fejl: '+e.message);return}
+  if(clOwn()){
+    try{
+      var mw=[],did=clDocId(id);
+      (await clList(clBase()+'/members')).forEach(function(m){
+        if(!m.surveys||!m.surveys[did])return;
+        var rest=Object.assign({},m.surveys);delete rest[did];
+        if(!Object.keys(rest).length){mw.push(clDel(clBase()+'/members/'+m._id));return}
+        var d={role:m.role,email:m.email,uid:m._id,added:m.added||Date.now(),surveys:rest};if(m.invite)d.invite=m.invite;
+        mw.push(clSet(clBase()+'/members/'+m._id,d,{exists:true}));
+      });
+      if(mw.length)await clCommit(mw);
+    }catch(e){}
+  }
   delete clSaved[id];
   responses=responses.filter(function(r){return (r.survey||DEFAULT_ID)!==id});
   surveys=surveys.filter(function(x){return x.id!==id});
@@ -568,11 +590,13 @@ tplReadManifest=async function(){
 tplRender=function(){
   var list=document.getElementById('tpl-list');
   if(!list)return;
+  var ro=!!(clAcc&&clAcc.only),up=document.getElementById('tpl-up');
+  if(up)up.style.display=ro?'none':'';
   list.innerHTML=cardTpls.map(function(t){
-    var id=esc(t.id),b=!!t.builtin;
+    var id=esc(t.id),b=!!t.builtin||ro;
     return '<div class="tplrow"><img data-p="'+esc(t.thumb)+'" alt=""><div class="tplname"><input type="text" value="'+esc(t.name)+'" maxlength="60" aria-label="Navn p\u00e5 skabelonen" data-id="'+id+'"'
-      +(b?' readonly title="Standardskabelon"':' onchange="tplRename(this.dataset.id,this.value)"')+'></div>'
-      +(b?'<span class="fhint" style="white-space:nowrap">Standard</span>'
+      +(b?' readonly'+(t.builtin?' title="Standardskabelon"':''):' onchange="tplRename(this.dataset.id,this.value)"')+'></div>'
+      +(b?(t.builtin?'<span class="fhint" style="white-space:nowrap">Standard</span>':'')
          :'<button class="btn btnsm" data-id="'+id+'" onclick="tplDelete(this.dataset.id)"'+(tplBusy?' disabled':'')+'><i class="fa-solid fa-trash"></i> Slet</button>')+'</div>';
   }).join('');
   tplFillImgs(list);
@@ -625,18 +649,16 @@ tplDelete=async function(id){
 };
 
 // -- Konti, medlemmer og invitationer ----------------------------------------------------------------
-async function clLinkAccount(id){
-  var u=await clGet('users/'+clUser.uid),a=(u&&u.accounts)||{};
-  a[id]=true;
-  await clCommit([clSet('users/'+clUser.uid,{email:clUser.email,accounts:a})]);
-}
-async function clCreateAccount(code){
-  var id=code||('a'+clRand(19));
+// Hver bruger har sin egen konto (p<uid>). En bidragyder har adgang til hele en konto eller kun til enkelte
+// sp\u00f8rgeskemaer (members/<uid>.surveys). Systemadministratoren kan \u00e5bne og \u00e6ndre alle konti.
+function clOwn(){return !!clAcc&&(clAcc.role==='owner'||clSys)}
+function clAccName(a){return (a.name||a.id)+(a.role==='owner'?'':a.role==='sys'?' (administrator)':' (delt med dig)')}
+async function clCreateAccount(){
+  var id='p'+clUser.uid;
   try{await clCommit([clSet('accounts/'+id,{name:clUser.email,owner:clUser.uid,created:Date.now(),invites:{}},{exists:false})])}
   catch(e){if(e.status!==409)throw e}
-  await clCommit([clSet('accounts/'+id+'/members/'+clUser.uid,{role:'owner',email:clUser.email,uid:clUser.uid,added:Date.now()})]);
-  await clLinkAccount(id);
-  try{localStorage.setItem(CL_LACC,id)}catch(e){}
+  try{await clCommit([clSet('accounts/'+id+'/members/'+clUser.uid,{role:'owner',email:clUser.email,uid:clUser.uid,added:Date.now()},{exists:false})])}
+  catch(e){if(e.status!==409)throw e}
   return id;
 }
 async function clAccept(code){
@@ -644,23 +666,23 @@ async function clAccept(code){
   if(!inv)throw new Error('Invitationen findes ikke l\u00e6ngere. Den er m\u00e5ske allerede brugt, eller den er trukket tilbage.');
   if(String(inv.email).toLowerCase()!==clUser.email)throw new Error('Invitationen er sendt til '+inv.email+', men du er logget ind som '+clUser.email+'.');
   if((inv.expires||0)<Date.now())throw new Error('Invitationen er udl\u00f8bet. Bed om en ny.');
-  if(inv.type==='new')await clCreateAccount(code);
-  else{
-    await clCommit([clSet('accounts/'+inv.acc+'/members/'+clUser.uid,{role:'editor',email:clUser.email,uid:clUser.uid,invite:code,added:Date.now()})]);
-    await clLinkAccount(inv.acc);
+  if(inv.type==='member'){
+    var have=null;try{have=await clGet('accounts/'+inv.acc+'/members/'+clUser.uid)}catch(e){}
+    if(!have){
+      var m={role:'editor',email:clUser.email,uid:clUser.uid,invite:code,added:Date.now()};
+      if(inv.surveys)m.surveys=inv.surveys;
+      await clCommit([clSet('accounts/'+inv.acc+'/members/'+clUser.uid,m)]);
+    }
     try{localStorage.setItem(CL_LACC,inv.acc)}catch(e){}
   }
   try{await clCommit([clDel('invites/'+code)])}catch(e){}
 }
+// own accounts first, then accounts shared with the user
 async function clMyAccounts(){
-  var u=await clGet('users/'+clUser.uid),ids=Object.keys((u&&u.accounts)||{}),out=[];
-  for(var i=0;i<ids.length;i++){
-    try{
-      var a=await clGet('accounts/'+ids[i]),m=a&&await clGet('accounts/'+ids[i]+'/members/'+clUser.uid);
-      if(a&&m){a.id=ids[i];a.role=m.role;out.push(a)}
-    }catch(e){}
-  }
-  return out.sort(function(a,b){return (a.created||0)-(b.created||0)});
+  var r=await clCall('/auth/accounts',{});
+  if(!r.ok)throw clErr(r);
+  var out=(r.j.list||[]).map(function(x){var a=x.doc||{};a.id=x.id;a.role=x.role;a.only=clSys?null:(x.surveys||null);return a});
+  return out.sort(function(a,b){return (a.role==='owner'?0:1)-(b.role==='owner'?0:1)||(a.created||0)-(b.created||0)});
 }
 function clPendingInvite(v){
   try{
@@ -669,20 +691,23 @@ function clPendingInvite(v){
   }catch(e){return ''}
 }
 function clInviteLink(code){return location.origin+location.pathname+'#invite='+code}
-async function clInvite(email,type){
+function clSvTitle(id){var sv=surveys.find(function(x){return clDocId(x.id)===id});return sv?String(sv.schema.title||'uden titel'):'slettet sp\u00f8rgeskema'}
+// scope: '' = all the account's surveys, otherwise the id of one survey
+async function clInvite(email,type,scope){
   email=String(email||'').trim().toLowerCase();
   if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))throw new Error('Skriv en gyldig e-mailadresse.');
-  var code='i'+clRand(23),now=Date.now();
+  var code='i'+clRand(23),now=Date.now(),inv={};
   var d={type:type,email:email,by:clUser.uid,byEmail:clUser.email,created:now,expires:now+14*86400000};
   var w=[];
   if(type==='member'){
     d.acc=clAcc.id;d.role='editor';d.accName=clAcc.name||'';
+    inv[code]={email:email,created:now,expires:d.expires};
+    if(scope){d.surveys={};d.surveys[clDocId(scope)]=true;d.svTitle=clSvTitle(clDocId(scope));inv[code].surveys=d.surveys}
     w.push(clSet('invites/'+code,d,{exists:false}));
-    var inv={};inv[code]={email:email,created:now,expires:d.expires};
     w.push(clSet('accounts/'+clAcc.id,{invites:inv},{exists:true},['invites.'+code]));
   }else w.push(clSet('invites/'+code,d,{exists:false}));
   await clCommit(w);
-  if(type==='member'){clAcc.invites=clAcc.invites||{};clAcc.invites[code]={email:email,created:now,expires:d.expires}}
+  if(type==='member'){clAcc.invites=clAcc.invites||{};clAcc.invites[code]=inv[code]}
   return clInviteLink(code);
 }
 async function clRevoke(code){
@@ -695,23 +720,76 @@ async function clRevoke(code){
   clRenderSettings();
 }
 async function clRemoveMember(uid,email){
-  if(!confirm('Fjern '+email+' fra kontoen? Personen mister adgangen til kontoens sp\u00f8rgeskemaer og svar.'))return;
+  if(!confirm('Fjern '+email+' fra kontoen? Personen mister adgangen til kontoens sp\u00f8rgeskemaer og svar. Personens egen konto ber\u00f8res ikke.'))return;
   try{await clCommit([clDel('accounts/'+clAcc.id+'/members/'+uid)]);toast('Medlemmet er fjernet')}
   catch(e){toast('Fejl: '+e.message)}
   clRenderSettings();
 }
 async function clRenameAccount(v){
   v=String(v||'').trim().slice(0,60);
-  if(!v||clAcc.role!=='owner')return;
+  if(!v||!clOwn())return;
   try{await clCommit([clSet('accounts/'+clAcc.id,{name:v},{exists:true},['name'])]);clAcc.name=v;clSidebar();toast('Navnet er gemt')}
   catch(e){toast('Fejl: '+e.message)}
 }
 async function clSwitch(id){
-  if(snap()!==savedSnap&&!confirm('Du har \u00e6ndringer, der ikke er gemt. Skift konto alligevel?')){clRenderSettings();return}
+  if(snap()!==savedSnap&&!confirm('Du har \u00e6ndringer, der ikke er gemt. Skift konto alligevel?')){clSidebar();clRenderSettings();return}
   var a=clAccs.find(function(x){return x.id===id});if(!a)return;
   clAcc=a;try{localStorage.setItem(CL_LACC,id)}catch(e){}
-  clSaved={};tplLoadedP=null;cardTpls=TPL_DEFAULTS.slice();
+  clSaved={};clMembers=[];tplLoadedP=null;cardTpls=TPL_DEFAULTS.slice();
   await openAdmin();
+}
+// the system administrator opens any account
+async function clOpenAny(id){
+  if(!clAccs.find(function(x){return x.id===id})){
+    var d=await clGet('accounts/'+id);if(!d)return;
+    d.id=id;d.role='sys';d.only=null;clAccs.push(d);
+  }
+  await clSwitch(id);
+}
+// who may do what: "ejer", "bidragyder \u00b7 alle sp\u00f8rgeskemaer" or the titles of the surveys
+function clScopeTxt(m){
+  if(m.role==='owner')return 'ejer';
+  if(!m.surveys)return 'bidragyder \u00b7 alle sp\u00f8rgeskemaer';
+  return 'bidragyder \u00b7 '+Object.keys(m.surveys).map(function(id){return '\u201c'+clSvTitle(id)+'\u201d'}).join(', ');
+}
+function clAccessForm(uid){
+  var m=clMembers.find(function(x){return x._id===uid}),box=document.getElementById('cl-ab-'+uid);if(!m||!box)return;
+  if(box.innerHTML){box.innerHTML='';return}
+  box.innerHTML='<div class="cl-accbox">'
+    +'<div class="field"><label for="cl-ar-'+uid+'">Rolle</label><select id="cl-ar-'+uid+'" style="width:auto" onchange="clAccessSync(\''+uid+'\')"><option value="editor">Bidragyder</option><option value="owner"'+(m.role==='owner'?' selected':'')+'>Ejer (kan ogs\u00e5 invitere og fjerne andre)</option></select></div>'
+    +'<div id="cl-as-'+uid+'"><div class="fhint" style="margin-bottom:4px">Adgang til</div><label class="cl-chk"><input type="checkbox" id="cl-aa-'+uid+'" onchange="clAccessSync(\''+uid+'\')"'+(m.surveys?'':' checked')+'> Alle sp\u00f8rgeskemaer p\u00e5 kontoen, ogs\u00e5 nye</label>'
+    +surveys.map(function(sv){var id=clDocId(sv.id);return '<label class="cl-chk"><input type="checkbox" data-s="'+esc(id)+'"'+(m.surveys&&m.surveys[id]?' checked':'')+'> '+esc(sv.schema.title||'uden titel')+'</label>'}).join('')+'</div>'
+    +'<div class="pact" style="margin-top:10px"><button class="btn btnp btnsm" onclick="clSaveAccess(\''+uid+'\')"><i class="fa-solid fa-check"></i> Gem adgang</button><button class="btn btnsm" onclick="clAccessForm(\''+uid+'\')">Annull\u00e9r</button></div></div>';
+  clAccessSync(uid);
+}
+function clAccessSync(uid){
+  var own=document.getElementById('cl-ar-'+uid).value==='owner',all=document.getElementById('cl-aa-'+uid).checked;
+  document.getElementById('cl-as-'+uid).style.display=own?'none':'';
+  document.querySelectorAll('#cl-as-'+uid+' input[data-s]').forEach(function(i){i.disabled=all});
+}
+async function clSaveAccess(uid){
+  var m=clMembers.find(function(x){return x._id===uid});if(!m)return;
+  var role=document.getElementById('cl-ar-'+uid).value,all=document.getElementById('cl-aa-'+uid).checked,sv={};
+  document.querySelectorAll('#cl-as-'+uid+' input[data-s]:checked').forEach(function(i){sv[i.dataset.s]=true});
+  if(role!=='owner'&&!all&&!Object.keys(sv).length){alert('V\u00e6lg mindst \u00e9t sp\u00f8rgeskema, eller fjern personen fra kontoen.');return}
+  var d={role:role,email:m.email,uid:uid,added:m.added||Date.now()};
+  if(m.invite)d.invite=m.invite;
+  if(role!=='owner'&&!all)d.surveys=sv;
+  try{await clCommit([clSet('accounts/'+clAcc.id+'/members/'+uid,d,{exists:true})]);toast('Adgangen er gemt')}
+  catch(e){toast('Fejl: '+e.message)}
+  clRenderMembers();
+}
+// an e-mail that is already a member: give access to one more survey (or all)
+async function clGrant(m,scope){
+  if(m.role==='owner'||!m.surveys)return m.email+' har allerede adgang til alle kontoens sp\u00f8rgeskemaer.';
+  var d={role:'editor',email:m.email,uid:m._id,added:m.added||Date.now()};
+  if(m.invite)d.invite=m.invite;
+  if(scope){
+    if(m.surveys[clDocId(scope)])return m.email+' har allerede adgang til sp\u00f8rgeskemaet.';
+    d.surveys=Object.assign({},m.surveys);d.surveys[clDocId(scope)]=true;
+  }
+  await clCommit([clSet('accounts/'+clAcc.id+'/members/'+m._id,d,{exists:true})]);
+  return m.email+' har nu adgang til '+(scope?'\u201c'+clSvTitle(clDocId(scope))+'\u201d':'alle kontoens sp\u00f8rgeskemaer')+'.';
 }
 function clLinkBox(email,link,subj,body,hint){
   return '<div class="fhint" style="margin:8px 0 6px">'+hint+'</div>'
@@ -722,10 +800,29 @@ function clLinkBox(email,link,subj,body,hint){
 function clErrBox(m){return '<div class="fhint" style="color:#8b1f1f;margin-top:8px">'+esc(m)+'</div>'}
 async function clSendInvite(type){
   var inp=document.getElementById(type==='new'?'cl-newemail':'cl-invemail'),out=document.getElementById(type==='new'?'cl-newout':'cl-invout');
+  var sel=document.getElementById('cl-invscope'),scope=type==='member'&&sel?sel.value:'';
+  var note=function(t){inp.value='';out.innerHTML='<div class="fhint" style="margin-top:8px">'+esc(t)+'</div>'};
   try{
-    var link=await clInvite(inp.value,type),email=inp.value.trim().toLowerCase();
+    var email=inp.value.trim().toLowerCase();
+    if(type==='member'){
+      var ex=clMembers.find(function(m){return m.email===email});
+      if(ex){note(await clGrant(ex,scope));clRenderMembers();return}
+      if(clSys){                                // a user who already exists gets access at once
+        var u=(await clOverview()).users.find(function(x){return x.email===email});
+        if(u){
+          var m={role:'editor',email:email,uid:u.uid,added:Date.now()};
+          if(scope){m.surveys={};m.surveys[clDocId(scope)]=true}
+          await clCommit([clSet('accounts/'+clAcc.id+'/members/'+u.uid,m,{exists:false})]);
+          note(email+' har allerede en bruger og har nu f\u00e5et adgang. Kontoen vises, n\u00e6ste gang personen logger ind.');
+          clRenderMembers();return;
+        }
+      }
+    }
+    var link=await clInvite(email,type,scope);
     inp.value='';
-    var subj='Invitation til sp\u00f8rgeskema-systemet',body='Hej\n\nDu er inviteret til sp\u00f8rgeskema-systemet'+(type==='member'?' (kontoen \u201c'+(clAcc.name||'')+'\u201d)':'')+'. \u00c5bn linket, og opret din bruger med denne e-mail ('+email+'):\n\n'+link+'\n\nLinket virker i 14 dage.';
+    var what=type==='new'?'sp\u00f8rgeskema-systemet, hvor du f\u00e5r din egen konto til dine sp\u00f8rgeskemaer'
+      :'at bidrage til '+(scope?'sp\u00f8rgeskemaet \u201c'+clSvTitle(clDocId(scope))+'\u201d':'kontoen \u201c'+(clAcc.name||'')+'\u201d')+' i sp\u00f8rgeskema-systemet';
+    var subj='Invitation til sp\u00f8rgeskema-systemet',body='Hej\n\nDu er inviteret til '+what+'. \u00c5bn linket, og opret din bruger med denne e-mail ('+email+'). Har du allerede en bruger, s\u00e5 log ind, n\u00e5r linket er \u00e5bnet:\n\n'+link+'\n\nLinket virker i 14 dage.';
     out.innerHTML=clLinkBox(email,link,subj,body,'Send linket til <b>'+esc(email)+'</b>. Det virker i 14 dage og kun med den e-mail.');
     if(type==='member')clRenderMembers();
   }catch(e){out.innerHTML=clErrBox(e.message)}
@@ -870,17 +967,22 @@ async function clLegacySync(on){
 renderSettings=function(){clRenderSettings();tplRender()};
 function clRenderSettings(){
   var el=document.getElementById('cl-settings');if(!el||!clAcc)return;
-  var own=clAcc.role==='owner',lg=clAcc.legacy||{};
+  var own=clOwn(),lg=clAcc.legacy||{};
+  var roleTxt=clAcc.role==='owner'?'ejer':clAcc.role==='sys'?'systemadministrator':clAcc.only?'bidragyder til enkelte sp\u00f8rgeskemaer':'bidragyder';
   var h='<div class="card"><div class="ch"><div class="ct"><i class="fa-solid fa-user"></i> Konto</div></div>'
-    +(clAccs.length>1?'<div class="field"><label for="cl-acc-sel">Aktiv konto</label><select id="cl-acc-sel" style="width:auto" onchange="clSwitch(this.value)">'
-      +clAccs.map(function(a){return '<option value="'+esc(a.id)+'"'+(a.id===clAcc.id?' selected':'')+'>'+esc(a.name||a.id)+'</option>'}).join('')+'</select></div>':'')
+    +(clAccs.length>1?'<div class="field"><label for="cl-acc-sel">Aktiv konto</label><select id="cl-acc-sel" style="width:auto;max-width:100%" onchange="clSwitch(this.value)">'
+      +clAccs.map(function(a){return '<option value="'+esc(a.id)+'"'+(a.id===clAcc.id?' selected':'')+'>'+esc(clAccName(a))+'</option>'}).join('')+'</select></div>':'')
     +'<div class="field"><label for="cl-accname">Kontoens navn</label><input type="text" id="cl-accname" maxlength="60" value="'+esc(clAcc.name||'')+'"'+(own?' onchange="clRenameAccount(this.value)"':' readonly')+'></div>'
-    +'<div class="fhint">Logget ind som <b>'+esc(clUser.email)+'</b> ('+(own?'ejer':'bidragyder')+').</div>'
+    +'<div class="fhint">Logget ind som <b>'+esc(clUser.email)+'</b> ('+roleTxt+').</div>'
     +'<div id="cl-pwbox"><div class="pact" style="margin-top:12px"><button class="btn btnsm" onclick="clPwForm()"><i class="fa-solid fa-key"></i> Skift adgangskode</button></div></div></div>'
     +'<div class="card"><div class="ch"><div class="ct"><i class="fa-solid fa-users"></i> Medlemmer</div></div><div id="cl-members"><div class="fhint">Henter...</div></div><div id="cl-resetout"></div>'
-    +(own?'<div class="field" style="margin-top:12px"><label for="cl-invemail">Invit\u00e9r en bidragyder (e-mail)</label><div style="display:flex;gap:8px;flex-wrap:wrap"><input type="email" id="cl-invemail" style="flex:1;min-width:200px"><button class="btn btnp" onclick="clSendInvite(\'member\')"><i class="fa-solid fa-user-plus"></i> Invit\u00e9r</button></div><div id="cl-invout"></div></div>':'')
+    +(own?'<div class="field" style="margin-top:12px"><label for="cl-invemail">Invit\u00e9r en bidragyder (e-mail)</label><div style="display:flex;gap:8px;flex-wrap:wrap"><input type="email" id="cl-invemail" style="flex:1;min-width:200px">'
+      +'<select id="cl-invscope" style="width:auto;max-width:100%" aria-label="Adgang til">'
+      +surveys.map(function(sv){return '<option value="'+esc(sv.id)+'"'+(sv.id===activeId?' selected':'')+'>Kun \u201c'+esc(sv.schema.title||'uden titel')+'\u201d</option>'}).join('')
+      +'<option value="">Alle sp\u00f8rgeskemaer p\u00e5 kontoen</option></select>'
+      +'<button class="btn btnp" onclick="clSendInvite(\'member\')"><i class="fa-solid fa-user-plus"></i> Invit\u00e9r</button></div><div id="cl-invout"></div></div>':'')
     +'</div>';
-  if(own&&(!lg.at||lg.sync)){
+  if(clSys&&clAcc.role==='owner'&&(!lg.at||lg.sync)){      // only the system administrator moves the old data
     h+='<div class="card"><div class="ch"><div class="ct"><i class="fa-solid fa-truck-arrow-right"></i> Flyt fra det gamle system</div></div>'
       +'<div class="fhint" style="margin-bottom:10px">'+(lg.at?'Sidst hentet '+fmtDateTime(lg.at)+'. Nye svar i det gamle system hentes automatisk, n\u00e5r nogen logger ind.':'Henter sp\u00f8rgeskemaer, svar og udgivelser fra det gamle system. Det gamle system \u00e6ndres ikke.')+'</div>'
       +'<div class="pact"><button class="btn btnp" onclick="clMigrateBtn(this)"><i class="fa-solid fa-cloud-arrow-down"></i> '+(lg.at?'Hent igen':'Hent fra det gamle system')+'</button>'
@@ -889,49 +991,94 @@ function clRenderSettings(){
   }
   if(clSys){
     h+='<div class="card"><div class="ch"><div class="ct"><i class="fa-solid fa-shield-halved"></i> Systemadministration</div></div>'
-      +'<div class="field"><label for="cl-newemail">Invit\u00e9r en ny bruger med egen konto (e-mail)</label><div style="display:flex;gap:8px;flex-wrap:wrap"><input type="email" id="cl-newemail" style="flex:1;min-width:200px"><button class="btn btnp" onclick="clSendInvite(\'new\')"><i class="fa-solid fa-user-plus"></i> Invit\u00e9r</button></div><div id="cl-newout"></div></div>'
+      +'<div class="field"><label for="cl-newemail">Invit\u00e9r en ny bruger, der f\u00e5r sin egen konto (e-mail)</label><div style="display:flex;gap:8px;flex-wrap:wrap"><input type="email" id="cl-newemail" style="flex:1;min-width:200px"><button class="btn btnp" onclick="clSendInvite(\'new\')"><i class="fa-solid fa-user-plus"></i> Invit\u00e9r</button></div><div id="cl-newout"></div></div>'
       +'<div class="field" style="margin-top:12px"><label for="cl-sysresetemail">Link til ny adgangskode for en bruger (e-mail)</label><div style="display:flex;gap:8px;flex-wrap:wrap"><input type="email" id="cl-sysresetemail" style="flex:1;min-width:200px"><button class="btn" onclick="clMakeReset({email:document.getElementById(\'cl-sysresetemail\').value},\'cl-sysresetout\')"><i class="fa-solid fa-key"></i> Lav link</button></div><div id="cl-sysreq"></div><div id="cl-sysresetout"></div></div>'
-      +'<div class="pact" style="margin-top:12px"><button class="btn btnsm" onclick="clDownloadPlayer()"><i class="fa-solid fa-download"></i> Hent afspiller-fil (index.html)</button></div></div>';
+      +'<div class="pact" style="margin-top:12px"><button class="btn btnsm" onclick="clDownloadPlayer()"><i class="fa-solid fa-download"></i> Hent afspiller-fil (index.html)</button></div></div>'
+      +'<div class="card"><div class="ch"><div class="ct"><i class="fa-solid fa-sitemap"></i> Alle konti og brugere</div></div><div id="cl-ov"><div class="fhint">Henter...</div></div></div>';
   }
   el.innerHTML=h;
   clRenderMembers();
-  if(clSys)clRenderSysReq();
+  if(clSys){clRenderSysReq();clRenderOverview()}
 }
 async function clRenderMembers(){
   var box=document.getElementById('cl-members');if(!box)return;
   try{clMembers=(await clList('accounts/'+clAcc.id+'/members')).sort(function(a,b){return (a.added||0)-(b.added||0)})}
   catch(e){box.innerHTML='<div class="fhint" style="color:#8b1f1f">'+esc(e.message)+'</div>';return}
-  var own=clAcc.role==='owner',emails={},inv0=clAcc.invites||{},used=[];
+  var own=clOwn(),emails={},inv0=clAcc.invites||{},used=[];
   if(own){                                   // invitations that have been used or withdrawn are no longer listed
     await Promise.all(Object.keys(inv0).map(function(c){return clGet('invites/'+c).then(function(d){if(!d)used.push(c)},function(){})}));
     if(used.length){
       try{await clCommit([clSet('accounts/'+clAcc.id,{},{exists:true},used.map(function(c){return 'invites.'+c}))]);used.forEach(function(c){delete inv0[c]})}catch(e){}
     }
   }
-  var rq=own||clSys?await clRequests():{};
+  var rq=clSys?await clRequests():{};
   var h=clMembers.map(function(m){
     emails[m.email]=1;
-    var me=m._id===clUser.uid,rm=own&&m.role!=='owner',pw=!me&&(clSys||rm);
-    return '<div class="cl-row"><span><b>'+esc(m.email)+'</b> \u00b7 '+(m.role==='owner'?'ejer':'bidragyder')+(me?' (dig)':'')+(rq[m._id]?' \u00b7 <i>har bedt om ny adgangskode</i>':'')+'</span>'
-      +(pw||rm?'<span style="display:flex;gap:6px;flex-wrap:wrap">'
+    var me=m._id===clUser.uid,ed=own&&!me&&m._id!==clAcc.owner,pw=clSys&&!me;
+    return '<div class="cl-row"><span><b>'+esc(m.email)+'</b> \u00b7 '+esc(clScopeTxt(m))+(me?' (dig)':'')+(rq[m._id]?' \u00b7 <i>har bedt om ny adgangskode</i>':'')+'</span>'
+      +(pw||ed?'<span style="display:flex;gap:6px;flex-wrap:wrap">'
         +(pw?'<button class="btn btnsm" data-u="'+esc(m._id)+'" onclick="clMakeReset({uid:this.dataset.u},\'cl-resetout\')"><i class="fa-solid fa-key"></i> Ny adgangskode</button>':'')
-        +(rm?'<button class="btn btnsm" data-u="'+esc(m._id)+'" data-e="'+esc(m.email)+'" onclick="clRemoveMember(this.dataset.u,this.dataset.e)"><i class="fa-solid fa-user-minus"></i> Fjern</button>':'')+'</span>':'')+'</div>';
+        +(ed?'<button class="btn btnsm" data-u="'+esc(m._id)+'" onclick="clAccessForm(this.dataset.u)"><i class="fa-solid fa-sliders"></i> Adgang</button>'
+          +'<button class="btn btnsm" data-u="'+esc(m._id)+'" data-e="'+esc(m.email)+'" onclick="clRemoveMember(this.dataset.u,this.dataset.e)"><i class="fa-solid fa-user-minus"></i> Fjern</button>':'')+'</span>':'')
+      +'<div id="cl-ab-'+esc(m._id)+'" style="flex-basis:100%"></div></div>';
   }).join('');
   var inv=clAcc.invites||{};
   Object.keys(inv).forEach(function(c){
     var i=inv[c];if(!i||emails[i.email])return;
     var gone=(i.expires||0)<Date.now();
-    h+='<div class="cl-row"><span>'+esc(i.email)+' \u00b7 <i>'+(gone?'invitation udl\u00f8bet':'inviteret, ikke oprettet endnu')+'</i></span>'
+    h+='<div class="cl-row"><span>'+esc(i.email)+' \u00b7 <i>'+(gone?'invitation udl\u00f8bet':'inviteret til '+esc(i.surveys?Object.keys(i.surveys).map(function(id){return '\u201c'+clSvTitle(id)+'\u201d'}).join(', '):'alle sp\u00f8rgeskemaer')+', ikke oprettet endnu')+'</i></span>'
       +(own?'<span style="display:flex;gap:6px">'+(gone?'':'<button class="btn btnsm" data-l="'+esc(clInviteLink(c))+'" onclick="copyText(this.dataset.l,\'Link kopieret\')"><i class="fa-solid fa-copy"></i> Link</button>')
         +'<button class="btn btnsm" data-c="'+esc(c)+'" onclick="clRevoke(this.dataset.c)"><i class="fa-solid fa-xmark"></i> '+(gone?'Fjern':'Tr\u00e6k tilbage')+'</button></span>':'')+'</div>';
   });
   box.innerHTML=h||'<div class="fhint">Ingen medlemmer.</div>';
 }
+// the system administrator: all accounts with their surveys and members, and all users
+async function clOverview(){
+  var r=await clCall('/admin/overview',{});
+  if(!r.ok)throw clErr(r);
+  clOv=r.j;
+  return clOv;
+}
+function clDay(t){return t?new Date(t).toLocaleDateString('da-DK'):''}
+async function clRenderOverview(){
+  var box=document.getElementById('cl-ov');if(!box)return;
+  try{await clOverview()}catch(e){box.innerHTML=clErrBox(e.message);return}
+  var um={},accs=clOv.accounts.slice().sort(function(a,b){return (a.created||0)-(b.created||0)});
+  clOv.users.forEach(function(u){um[u.uid]=u});
+  var h='<div class="fhint" style="margin-bottom:4px">'+accs.length+' konti og '+clOv.users.length+' brugere. \u00c5bn en konto for at se og redigere dens sp\u00f8rgeskemaer og svar og styre adgangen under Medlemmer.</div>';
+  accs.forEach(function(a){
+    var t={},cur=a.id===clAcc.id;
+    a.surveys.forEach(function(s){t[s.id]=s.title||'uden titel'});
+    h+='<div class="cl-acc"><div class="cl-head"><span><b>'+esc(a.name||a.id)+'</b>'+(um[a.owner]?' \u00b7 ejer '+esc(um[a.owner].email):' \u00b7 <i>ejeren er slettet</i>')+(cur?' \u00b7 <i>\u00e5ben nu</i>':'')+'</span>'
+      +'<button class="btn btnsm" data-a="'+esc(a.id)+'" onclick="clOpenAny(this.dataset.a)"'+(cur?' disabled':'')+'><i class="fa-solid fa-folder-open"></i> \u00c5bn</button></div>'
+      +'<div class="cl-sub">'+(a.surveys.length?a.surveys.map(function(s){return '<i class="fa-regular fa-file-lines"></i> '+esc(s.title||'uden titel')+' \u00b7 '+s.responses+' svar'+(s.pub?' \u00b7 udgivet':'')+(s.active?'':' \u00b7 deaktiveret')}).join('<br>'):'Ingen sp\u00f8rgeskemaer')+'</div>'
+      +'<div class="cl-sub">'+a.members.map(function(m){return '<i class="fa-regular fa-user"></i> '+esc(m.email)+' \u00b7 '+(m.role==='owner'?'ejer':'bidragyder'+(m.surveys?' ('+Object.keys(m.surveys).map(function(x){return '\u201c'+esc(t[x]||'slettet sp\u00f8rgeskema')+'\u201d'}).join(', ')+')':''))}).join('<br>')+'</div></div>';
+  });
+  h+='<div class="fhint" style="margin:16px 0 2px"><b>Brugere</b></div><div id="cl-ovout"></div>';
+  clOv.users.forEach(function(u){
+    var where=accs.filter(function(a){return a.members.some(function(m){return m.uid===u.uid})}).map(function(a){return a.name||a.id});
+    var act=u.uid!==clUser.uid&&!u.sys;
+    h+='<div class="cl-row"><span><b>'+esc(u.email)+'</b>'+(u.sys?' \u00b7 systemadministrator':'')+' \u00b7 oprettet '+esc(clDay(u.created))+(u.req?' \u00b7 <i>har bedt om ny adgangskode</i>':'')
+      +'<br><small style="color:var(--t2)">'+(where.length?'Konti: '+esc(where.join(', ')):'Ingen konti')+'</small></span>'
+      +(act?'<span style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn btnsm" data-u="'+esc(u.uid)+'" onclick="clMakeReset({uid:this.dataset.u},\'cl-ovout\')"><i class="fa-solid fa-key"></i> Ny adgangskode</button>'
+        +'<button class="btn btnsm" data-u="'+esc(u.uid)+'" data-e="'+esc(u.email)+'" onclick="clDelUser(this.dataset.u,this.dataset.e)"><i class="fa-solid fa-user-slash"></i> Slet bruger</button></span>':'')+'</div>';
+  });
+  box.innerHTML=h;
+}
+async function clDelUser(uid,email){
+  if(!confirm('Slet brugeren '+email+'?\n\nPersonen kan ikke l\u00e6ngere logge ind og mister adgangen til alle konti. Sp\u00f8rgeskemaer og svar i personens egen konto bevares og kan stadig \u00e5bnes her.'))return;
+  var r=await clCall('/admin/deluser',{uid:uid});
+  if(!r.ok){toast('Fejl: '+clErr(r).message);return}
+  toast(email+' er slettet');
+  clRenderOverview();clRenderMembers();
+}
 function clSidebar(){
   var lg=document.querySelector('.slogo');if(!lg||!clAcc)return;
   var p=document.getElementById('cl-acc');
   if(!p){p=document.createElement('p');p.id='cl-acc';lg.appendChild(p)}
-  p.textContent=clAcc.name||'';
+  if(clAccs.length>1)p.innerHTML='<select aria-label="Konto" onchange="clSwitch(this.value)">'
+    +clAccs.map(function(a){return '<option value="'+esc(a.id)+'"'+(a.id===clAcc.id?' selected':'')+'>'+esc(clAccName(a))+'</option>'}).join('')+'</select>';
+  else p.textContent=clAcc.name||'';
 }
 
 // -- Login-skaermen --------------------------------------------------------------------------------
@@ -960,12 +1107,12 @@ function clView(mode,o){
       +clLinkBtn('Ny bruger? Opret dig','clView(\'register\',{email:document.getElementById(\'cl-email\').value})')+'</div>';
     go=clDoLogin;
   }else if(mode==='forgot'){
-    h='<p class="cl-p">Skriv din e-mail. Ejeren af din konto f\u00e5r besked og kan sende dig et link, hvor du v\u00e6lger en ny adgangskode.</p>'+clField('cl-email','E-mail','email','username',o.email)
+    h='<p class="cl-p">Skriv din e-mail. Systemadministratoren f\u00e5r besked og kan sende dig et link, hvor du v\u00e6lger en ny adgangskode.</p>'+clField('cl-email','E-mail','email','username',o.email)
       +'<div class="lerr" id="lerr"></div><button class="lbtn" id="cl-go">Bed om ny adgangskode <i class="fa-solid fa-paper-plane"></i></button>'
       +'<div class="lsep"></div><div class="cl-links">'+clLinkBtn('Tilbage til log ind','clView(\'login\')')+'</div>';
     go=clDoForgot;
   }else if(mode==='register'){
-    h=(o.invite?'<p class="cl-p">Du er inviteret'+(o.accName?' til kontoen <b>'+esc(o.accName)+'</b>':'')+'. V\u00e6lg en adgangskode for at oprette din bruger.</p>'
+    h=(o.invite?'<p class="cl-p">Du er inviteret'+(o.svTitle?' til at bidrage til sp\u00f8rgeskemaet <b>'+esc(o.svTitle)+'</b>':o.accName?' til kontoen <b>'+esc(o.accName)+'</b>':'')+'. V\u00e6lg en adgangskode for at oprette din bruger. Har du allerede en bruger, s\u00e5 log ind i stedet.</p>'
         :'<p class="cl-p">Nye brugere skal inviteres. \u00c5bn linket i din invitation for at oprette dig.</p>')
       +clField('cl-email','E-mail','email','username',o.email,!!o.invite)+clField('cl-pw','Adgangskode (mindst 8 tegn)','password','new-password')
       +clField('cl-pw2','Gentag adgangskoden','password','new-password')
@@ -1013,7 +1160,7 @@ function clDoForgot(){
     var em=clVal2('cl-email').toLowerCase();
     if(!em)throw new Error('Skriv din e-mail.');
     await clAuth('forgot',{email:em});
-    clErrMsg('Tak. Har e-mailen en bruger, kan ejeren af din konto nu se, at du har bedt om en ny adgangskode. Haster det, s\u00e5 kontakt ejeren direkte.',true);
+    clErrMsg('Tak. Har e-mailen en bruger, kan systemadministratoren nu se, at du har bedt om en ny adgangskode. Haster det, s\u00e5 kontakt systemadministratoren direkte.',true);
   });
 }
 function clNewPw(){
@@ -1057,8 +1204,8 @@ async function clEnter(){
     var code=clPendingInvite(),note='';
     if(code){try{await clAccept(code)}catch(e){note=e.message}clPendingInvite(null)}
     clAccs=await clMyAccounts();
-    if(!clAccs.length&&clSys){
-      await clCreateAccount('');
+    if(!clAccs.some(function(a){return a.role==='owner'})){
+      await clCreateAccount();
       clAccs=await clMyAccounts();
     }
     if(!clAccs.length){clView('noacc');clErrMsg(note);return}
@@ -1071,7 +1218,12 @@ async function clEnter(){
 openAdmin=async function(){
   clView('busy',{text:'Henter dine sp\u00f8rgeskemaer...'});
   clSaved={};surveys=[];responses=[];
+  clEmpty=false;
   var ok=await ghPull(true);
+  if(!ok&&clEmpty){                                // the only shared survey is gone: open the user's own account
+    var mine=clAccs.find(function(a){return a.role==='owner'&&a.id!==clAcc.id});
+    if(mine){clAcc=mine;try{localStorage.setItem(CL_LACC,mine.id)}catch(e){}await openAdmin();toast('Sp\u00f8rgeskemaet, du var inviteret til, findes ikke l\u00e6ngere.');return}
+  }
   if(!ok){clView('retry');clErrMsg(document.getElementById('gh-info').textContent);return}
   document.getElementById('login-overlay').classList.add('hidden');
   document.getElementById('gh-bar').style.display='flex';
@@ -1079,7 +1231,7 @@ openAdmin=async function(){
   tplLoadedP=null;
   updateBadge();startAutoSave();nav('dashboard');
   var lg=clAcc.legacy||{};
-  if(lg.sync)clMigrate(false,true).catch(function(e){console.warn('Hentning fra det gamle system:',e)});
+  if(lg.sync&&!clAcc.only)clMigrate(false,true).catch(function(e){console.warn('Hentning fra det gamle system:',e)});
 };
 
 (async function clBoot(){
@@ -1089,12 +1241,18 @@ openAdmin=async function(){
     +'.cl-lnk{background:none;border:none;padding:0;font:inherit;font-size:13px;color:var(--t2);text-decoration:underline;cursor:pointer}'
     +'.cl-sec{background:transparent;color:var(--t);border:.5px solid var(--bd2)}.cl-sec:hover{background:var(--bg2)}'
     +'.cl-row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-bottom:.5px solid var(--bd);font-size:14px;flex-wrap:wrap}'
-    +'.cl-tab{border-collapse:collapse;font-size:13px;width:100%}.cl-tab th,.cl-tab td{text-align:left;padding:6px 8px;border-bottom:.5px solid var(--bd)}';
+    +'.cl-tab{border-collapse:collapse;font-size:13px;width:100%}.cl-tab th,.cl-tab td{text-align:left;padding:6px 8px;border-bottom:.5px solid var(--bd)}'
+    +'.cl-chk{display:flex;gap:8px;align-items:center;font-size:14px;margin:4px 0;cursor:pointer}.cl-chk input{width:auto;margin:0}'
+    +'.cl-accbox{margin:8px 0 4px;padding:12px 14px;border:.5px solid var(--bd2);border-radius:8px;background:var(--bg2)}'
+    +'.cl-acc{padding:10px 0;border-bottom:.5px solid var(--bd)}.cl-head{display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:14px;flex-wrap:wrap}'
+    +'.cl-sub{font-size:13px;color:var(--t2);line-height:1.7;margin-top:4px}.cl-sub i{width:14px;opacity:.7}'
+    +'#cl-acc select{background:transparent;color:inherit;border:.5px solid var(--bdd);border-radius:4px;font:inherit;font-size:11px;padding:2px 4px;margin-top:4px;max-width:100%;width:100%}#cl-acc option{color:#1a1a1a}';
   document.head.appendChild(st);
   var m=/[#&]invite=([A-Za-z0-9]{16,40})/.exec(location.hash);
   if(m){try{sessionStorage.setItem(CL_INV,m[1])}catch(e){}history.replaceState(null,'',location.pathname+location.search)}
   var r=/[#&]reset=([A-Za-z0-9_-]{20,60})/.exec(location.hash);
   if(r){clResetCode=r[1];history.replaceState(null,'',location.pathname+location.search)}
+  window.addEventListener('hashchange',function(){if(/[#&](invite|reset)=/.test(location.hash))location.reload()});
   if(!CL_OK){clView('setup');return}
   if(clResetCode){                      // a link for a new password
     clView('busy',{text:'Henter...'});
@@ -1111,7 +1269,7 @@ openAdmin=async function(){
   if(code){
     try{
       var inv=await clGet('invites/'+code,true);
-      if(inv&&(inv.expires||0)>Date.now()){clView('register',{invite:code,email:inv.email,accName:inv.type==='member'?inv.accName:''});return}
+      if(inv&&(inv.expires||0)>Date.now()){clView('register',{invite:code,email:inv.email,accName:inv.type==='member'?inv.accName:'',svTitle:inv.type==='member'?inv.svTitle:''});return}
     }catch(e){}
     clPendingInvite(null);
     clView('login');clErrMsg('Invitationen er ugyldig eller udl\u00f8bet. Bed om en ny.');
