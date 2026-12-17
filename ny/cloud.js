@@ -223,13 +223,14 @@ ghPull=async function(silent){
     clEmpty=fresh&&!!clAcc.only;
     if(clEmpty)throw new Error('Sp\u00f8rgeskemaet, du var inviteret til, findes ikke l\u00e6ngere.');
     if(fresh)list=[clNewSurvey()];
+    var keep=fresh&&clAcc.role!=='sys';           // support: opening an empty account writes nothing until something is changed
     surveys=list;responses=rs;
     fixSlugs();useSurvey(activeId);
-    savedSnap=fresh?'':snap();
+    savedSnap=keep?'':snap();
     setGhStatus('ok','Hentet \u2014 '+new Date().toLocaleTimeString('da-DK'));
     refreshAll();
     if(!silent)toast('Hentet');
-    if(fresh)ghSave(true);
+    if(keep)ghSave(true);
     return true;
   }catch(e){setGhStatus('error','Fejl: '+e.message);if(!silent)toast('Fejl: '+e.message);return false}
 };
@@ -745,11 +746,37 @@ async function clSwitch(id){
 }
 // the system administrator opens any account
 async function clOpenAny(id){
-  if(!clAccs.find(function(x){return x.id===id})){
-    var d=await clGet('accounts/'+id);if(!d)return;
-    d.id=id;d.role='sys';d.only=null;clAccs.push(d);
+  try{
+    if(!clAccs.find(function(x){return x.id===id})){
+      var d=await clGet('accounts/'+id);if(!d){toast('Kontoen findes ikke l\u00e6ngere.');return}
+      d.id=id;d.role='sys';d.only=null;clAccs.push(d);
+    }
+    await clSwitch(id);
+  }catch(e){toast('Fejl: '+e.message)}
+}
+// support: the system administrator goes straight to a survey in any account
+async function clEditAny(btn){
+  var acc=btn.dataset.a,sid=btn.dataset.s;
+  if(!clAcc||clAcc.id!==acc){
+    await clOpenAny(acc);
+    if(!clAcc||clAcc.id!==acc||!document.getElementById('login-overlay').classList.contains('hidden'))return;   // cancelled or not loaded
   }
-  await clSwitch(id);
+  var sv=surveys.find(function(x){return clDocId(x.id)===sid});
+  if(!sv){toast('Sp\u00f8rgeskemaet findes ikke l\u00e6ngere.');return}
+  openSurvey(sv.id);
+}
+function clHome(){var m=clAccs.find(function(a){return a.role==='owner'});if(m)clSwitch(m.id)}
+function clOwnerEmail(a){var u=clOv&&a&&clOv.users.find(function(x){return x.uid===a.owner});return u?u.email:''}
+// a bar at the top while the system administrator works in another user's account
+function clSupBar(){
+  var main=document.querySelector('.main');if(!main)return;
+  var b=document.getElementById('cl-sup');
+  if(!clAcc||clAcc.role!=='sys'){if(b)b.remove();return}
+  if(!b){b=document.createElement('div');b.id='cl-sup';b.setAttribute('role','status');main.insertBefore(b,main.firstChild)}
+  var e=clOwnerEmail(clAcc),n=clAcc.name||clAcc.id;
+  b.innerHTML='<i class="fa-solid fa-life-ring"></i><span><b>Support:</b> Du arbejder i kontoen \u201c'+esc(n)+'\u201d'+(e&&e!==n?' ('+esc(e)+')':'')+' som systemadministrator. \u00c6ndringer gemmes i brugerens konto.'
+    +' Bed brugeren genindl\u00e6se siden, n\u00e5r du er f\u00e6rdig, s\u00e5 brugerens n\u00e6ste gem ikke overskriver dine rettelser.</span>'
+    +'<button class="btn btnsm" onclick="clHome()"><i class="fa-solid fa-house"></i> Tilbage til min konto</button>';
 }
 // who may do what: "ejer", "bidragyder \u00b7 alle sp\u00f8rgeskemaer" or the titles of the surveys
 function clScopeTxt(m){
@@ -1054,7 +1081,7 @@ async function clRenderOverview(){
   var um={},accs=clOv.accounts.slice().sort(function(a,b){return (a.created||0)-(b.created||0)});
   clOv.users.forEach(function(u){um[u.uid]=u});
   var many=accs.length>1;
-  var h='<div class="fhint" style="margin-bottom:4px">'+accs.length+' konti og '+clOv.users.length+' brugere. \u00c5bn en konto for at se og redigere dens sp\u00f8rgeskemaer og svar og styre adgangen under Medlemmer.'
+  var h='<div class="fhint" style="margin-bottom:4px">'+accs.length+' konti og '+clOv.users.length+' brugere. Med <b>Redig\u00e9r</b> g\u00e5r du direkte til et sp\u00f8rgeskema, fx for at rette en fejl som support. \u00c5bn en konto for at se alle dens sp\u00f8rgeskemaer og svar og styre adgangen under Medlemmer.'
     +(many?' Med <b>Flyt</b> flytter du et sp\u00f8rgeskema og dets svar til en anden konto.':'')+'</div>'
     +(clOvNote?'<div class="cl-accbox" style="font-size:14px"><i class="fa-solid fa-circle-check" style="color:#3a7d44"></i> '+clOvNote+'</div>':'');
   accs.forEach(function(a){
@@ -1064,7 +1091,8 @@ async function clRenderOverview(){
       +'<button class="btn btnsm" data-a="'+esc(a.id)+'" onclick="clOpenAny(this.dataset.a)"'+(cur?' disabled':'')+'><i class="fa-solid fa-folder-open"></i> \u00c5bn</button></div>'
       +'<div class="cl-sub">'+(a.surveys.length?a.surveys.map(function(s){
         return '<div class="cl-sv"><span><i class="fa-regular fa-file-lines"></i> '+esc(s.title||'uden titel')+' \u00b7 '+s.responses+' svar'+(s.pub?' \u00b7 udgivet':'')+(s.active?'':' \u00b7 deaktiveret')+'</span>'
-          +(many?'<button class="btn btnsm" data-a="'+esc(a.id)+'" data-s="'+esc(s.id)+'" onclick="clMoveForm(this)"><i class="fa-solid fa-right-left"></i> Flyt</button>':'')+'</div>';
+          +'<span style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn btnsm" data-a="'+esc(a.id)+'" data-s="'+esc(s.id)+'" onclick="clEditAny(this)"><i class="fa-solid fa-pen"></i> Redig\u00e9r</button>'
+          +(many?'<button class="btn btnsm" data-a="'+esc(a.id)+'" data-s="'+esc(s.id)+'" onclick="clMoveForm(this)"><i class="fa-solid fa-right-left"></i> Flyt</button>':'')+'</span></div>';
       }).join(''):'Ingen sp\u00f8rgeskemaer')+'</div><div class="cl-mv"></div>'
       +'<div class="cl-sub">'+a.members.map(function(m){return '<i class="fa-regular fa-user"></i> '+esc(m.email)+' \u00b7 '+(m.role==='owner'?'ejer':'bidragyder'+(m.surveys?' ('+Object.keys(m.surveys).map(function(x){return '\u201c'+esc(t[x]||'slettet sp\u00f8rgeskema')+'\u201d'}).join(', ')+')':''))}).join('<br>')+'</div></div>';
   });
@@ -1148,6 +1176,7 @@ function clSidebar(){
   if(clAccs.length>1)p.innerHTML='<select aria-label="Konto" onchange="clSwitch(this.value)">'
     +clAccs.map(function(a){return '<option value="'+esc(a.id)+'"'+(a.id===clAcc.id?' selected':'')+'>'+esc(clAccName(a))+'</option>'}).join('')+'</select>';
   else p.textContent=clAcc.name||'';
+  clSupBar();
 }
 
 // -- Login-skaermen --------------------------------------------------------------------------------
@@ -1316,6 +1345,7 @@ openAdmin=async function(){
     +'.cl-acc{padding:10px 0;border-bottom:.5px solid var(--bd)}.cl-head{display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:14px;flex-wrap:wrap}'
     +'.cl-sub{font-size:13px;color:var(--t2);line-height:1.7;margin-top:4px}.cl-sub i{width:14px;opacity:.7}'
     +'.cl-sv{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:2px 0}.cl-sv .btn i{width:auto;opacity:1}'
+    +'#cl-sup{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:8px 1.25rem;background:#fbefcf;border-bottom:.5px solid #e2c777;font-size:13px;color:#6b4800;line-height:1.5}#cl-sup span{flex:1;min-width:220px}'
     +'#cl-acc select{background:transparent;color:inherit;border:.5px solid var(--bdd);border-radius:4px;font:inherit;font-size:11px;padding:2px 4px;margin-top:4px;max-width:100%;width:100%}#cl-acc option{color:#1a1a1a}';
   document.head.appendChild(st);
   var m=/[#&]invite=([A-Za-z0-9]{16,40})/.exec(location.hash);
