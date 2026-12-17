@@ -9,7 +9,7 @@ var CL_OK=/^https?:\/\/[^\/]+/.test(CL_API);
 var CL_ASSET=window.QS_ASSET||'';
 var CL_SES='qs_cloud_session',CL_LACC='qs_cloud_account',CL_INV='qs_cloud_invite';
 var CL_PART=700000,CL_PUBW=1120,CL_REQ=1500000,CL_MAXW=25;
-var clUser=null,clAcc=null,clAccs=[],clSys=false,clOv=null,clEmpty=false,clSaved={},clBlobOk={},clBlobCache={},clImgHash={},clPubImg={},clMembers=[],clLegacyRep='',clResetCode='',clResetEmail='';
+var clUser=null,clAcc=null,clAccs=[],clSys=false,clOv=null,clOvNote='',clEmpty=false,clSaved={},clBlobOk={},clBlobCache={},clImgHash={},clPubImg={},clMembers=[],clLegacyRep='',clResetCode='',clResetEmail='';
 ghConfig=null;
 CARD_FONT_URL=CL_ASSET+'skabeloner/SpaceGrotesk-SemiBold.ttf';
 TPL_MANIFEST=CL_ASSET+'skabeloner/skabeloner.json';
@@ -32,6 +32,11 @@ var CL_MSG={
   RESET_GONE:'Linket er ugyldigt eller udl\u00f8bet. Bed om et nyt.',
   NO_USER:'Der findes ingen bruger med den e-mail.',
   BAD_USER:'Den bruger kan ikke slettes.',
+  BAD_MOVE:'Sp\u00f8rgeskemaet kan ikke flyttes dertil.',
+  NO_ACCOUNT:'Kontoen findes ikke l\u00e6ngere. Opdat\u00e9r oversigten.',
+  NO_SURVEY:'Sp\u00f8rgeskemaet findes ikke l\u00e6ngere p\u00e5 kontoen. Opdat\u00e9r oversigten.',
+  SURVEY_EXISTS:'Den anden konto har allerede et sp\u00f8rgeskema med samme id, s\u00e5 det kan ikke flyttes dertil.',
+  RESPONSE_EXISTS:'Den anden konto har allerede nogle af de samme svar, s\u00e5 sp\u00f8rgeskemaet kan ikke flyttes dertil.',
   BAD_EMAIL:'Ugyldig e-mailadresse.',
   SESSION:'Du er blevet logget ud. Log ind igen.',
   DENIED:'Ingen adgang.',
@@ -888,6 +893,7 @@ async function clLegacyData(){
   if(!r2.ok)throw new Error('Det gamle systems data kunne ikke hentes ('+r2.status+').');
   return await r2.json();
 }
+function clMovedAway(id){return !!(clAcc&&clAcc.moved&&clAcc.moved[clDocId(id)])}
 function clLegacySig(o){return strHash(JSON.stringify([o.schema,o.purpose,o.purposeText||'',o.slug||'',o.active===false,o.card||null]))}
 // full: also surveys (and their published pages). Otherwise only answers that are not here yet.
 async function clMigrate(full,silent){
@@ -899,6 +905,7 @@ async function clMigrate(full,silent){
     old.forEach(function(o){
       var sig=clLegacySig(o),cur=surveys.find(function(x){return x.id===o.id}),title=(o.schema&&o.schema.title)||o.id;
       var pub=!!(o.deploy&&o.deploy.at);
+      if(!cur&&clMovedAway(o.id)){lines.push([title,'flyttet til en anden konto']);return}
       if(cur&&cur.legacy&&cur.legacy.sig===sig){lines.push([title,'ingen \u00e6ndringer i det gamle']);if(pub&&!(cur.deploy&&cur.deploy.at))toPub.push(cur);return}
       if(cur&&cur.legacy&&cur.legacy.mine&&cur.legacy.mine!==contentSig(cur)){lines.push([title,'\u00e6ndret i begge systemer: det nye er beholdt']);return}
       if(cur&&!cur.legacy){lines.push([title,'findes allerede her: ikke overskrevet']);return}
@@ -930,7 +937,7 @@ async function clMigrate(full,silent){
   }
   var ids={};surveys.forEach(function(s){ids[s.id]=1});
   var src=(data.responses||[]).map(function(r){var c=JSON.parse(JSON.stringify(r||{}));if(!c.survey)c.survey=DEFAULT_ID;return c});
-  var skipped=src.filter(function(r){return !ids[r.survey]}).length;
+  var skipped=src.filter(function(r){return !ids[r.survey]&&!clMovedAway(r.survey)}).length;
   var add=await clAddResponses(src.filter(function(r){return ids[r.survey]}));
   if(clAcc.role==='owner'){
     var lg=Object.assign({},clAcc.legacy||{},{at:Date.now()});
@@ -942,7 +949,8 @@ async function clMigrate(full,silent){
     var h='<table class="cl-tab"><tr><th>Sp\u00f8rgeskema</th><th>Skema</th><th>Svar i det gamle</th><th>Svar her</th></tr>';
     old.forEach(function(o){
       var n0=src.filter(function(r){return r.survey===o.id}).length,n1=myResponses(o.id).length,l=lines.find(function(x){return x[0]===((o.schema&&o.schema.title)||o.id)});
-      h+='<tr><td>'+esc((o.schema&&o.schema.title)||o.id)+'</td><td>'+esc(l?l[1]:'')+'</td><td>'+n0+'</td><td>'+n1+(n1>=n0?' <i class="fa-solid fa-circle-check" style="color:#3a7d44"></i>':' <i class="fa-solid fa-triangle-exclamation" style="color:#8b1f1f"></i>')+'</td></tr>';
+      var away=!surveys.some(function(x){return x.id===o.id})&&clMovedAway(o.id);
+      h+='<tr><td>'+esc((o.schema&&o.schema.title)||o.id)+'</td><td>'+esc(l?l[1]:'')+'</td><td>'+n0+'</td><td>'+(away?'\u2013':n1+(n1>=n0?' <i class="fa-solid fa-circle-check" style="color:#3a7d44"></i>':' <i class="fa-solid fa-triangle-exclamation" style="color:#8b1f1f"></i>'))+'</td></tr>';
     });
     h+='</table><div class="fhint" style="margin-top:6px">'+add.length+' nye svar hentet.'+(skipped?' '+skipped+' svar h\u00f8rer til sp\u00f8rgeskemaer, der ikke findes l\u00e6ngere, og er ikke hentet.':'')+'</div>';
     clLegacyRep=h;
@@ -1045,13 +1053,19 @@ async function clRenderOverview(){
   try{await clOverview()}catch(e){box.innerHTML=clErrBox(e.message);return}
   var um={},accs=clOv.accounts.slice().sort(function(a,b){return (a.created||0)-(b.created||0)});
   clOv.users.forEach(function(u){um[u.uid]=u});
-  var h='<div class="fhint" style="margin-bottom:4px">'+accs.length+' konti og '+clOv.users.length+' brugere. \u00c5bn en konto for at se og redigere dens sp\u00f8rgeskemaer og svar og styre adgangen under Medlemmer.</div>';
+  var many=accs.length>1;
+  var h='<div class="fhint" style="margin-bottom:4px">'+accs.length+' konti og '+clOv.users.length+' brugere. \u00c5bn en konto for at se og redigere dens sp\u00f8rgeskemaer og svar og styre adgangen under Medlemmer.'
+    +(many?' Med <b>Flyt</b> flytter du et sp\u00f8rgeskema og dets svar til en anden konto.':'')+'</div>'
+    +(clOvNote?'<div class="cl-accbox" style="font-size:14px"><i class="fa-solid fa-circle-check" style="color:#3a7d44"></i> '+clOvNote+'</div>':'');
   accs.forEach(function(a){
     var t={},cur=a.id===clAcc.id;
     a.surveys.forEach(function(s){t[s.id]=s.title||'uden titel'});
     h+='<div class="cl-acc"><div class="cl-head"><span><b>'+esc(a.name||a.id)+'</b>'+(um[a.owner]?' \u00b7 ejer '+esc(um[a.owner].email):' \u00b7 <i>ejeren er slettet</i>')+(cur?' \u00b7 <i>\u00e5ben nu</i>':'')+'</span>'
       +'<button class="btn btnsm" data-a="'+esc(a.id)+'" onclick="clOpenAny(this.dataset.a)"'+(cur?' disabled':'')+'><i class="fa-solid fa-folder-open"></i> \u00c5bn</button></div>'
-      +'<div class="cl-sub">'+(a.surveys.length?a.surveys.map(function(s){return '<i class="fa-regular fa-file-lines"></i> '+esc(s.title||'uden titel')+' \u00b7 '+s.responses+' svar'+(s.pub?' \u00b7 udgivet':'')+(s.active?'':' \u00b7 deaktiveret')}).join('<br>'):'Ingen sp\u00f8rgeskemaer')+'</div>'
+      +'<div class="cl-sub">'+(a.surveys.length?a.surveys.map(function(s){
+        return '<div class="cl-sv"><span><i class="fa-regular fa-file-lines"></i> '+esc(s.title||'uden titel')+' \u00b7 '+s.responses+' svar'+(s.pub?' \u00b7 udgivet':'')+(s.active?'':' \u00b7 deaktiveret')+'</span>'
+          +(many?'<button class="btn btnsm" data-a="'+esc(a.id)+'" data-s="'+esc(s.id)+'" onclick="clMoveForm(this)"><i class="fa-solid fa-right-left"></i> Flyt</button>':'')+'</div>';
+      }).join(''):'Ingen sp\u00f8rgeskemaer')+'</div><div class="cl-mv"></div>'
       +'<div class="cl-sub">'+a.members.map(function(m){return '<i class="fa-regular fa-user"></i> '+esc(m.email)+' \u00b7 '+(m.role==='owner'?'ejer':'bidragyder'+(m.surveys?' ('+Object.keys(m.surveys).map(function(x){return '\u201c'+esc(t[x]||'slettet sp\u00f8rgeskema')+'\u201d'}).join(', ')+')':''))}).join('<br>')+'</div></div>';
   });
   h+='<div class="fhint" style="margin:16px 0 2px"><b>Brugere</b></div><div id="cl-ovout"></div>';
@@ -1064,6 +1078,61 @@ async function clRenderOverview(){
         +'<button class="btn btnsm" data-u="'+esc(u.uid)+'" data-e="'+esc(u.email)+'" onclick="clDelUser(this.dataset.u,this.dataset.e)"><i class="fa-solid fa-user-slash"></i> Slet bruger</button></span>':'')+'</div>';
   });
   box.innerHTML=h;
+}
+// the system administrator moves a survey with its answers to another account (e.g. to the user who made it)
+function clOvAcc(id){return clOv&&clOv.accounts.find(function(x){return x.id===id})}
+function clMoveForm(btn){
+  var from=btn.dataset.a,sid=btn.dataset.s,box=btn.closest('.cl-acc').querySelector('.cl-mv');
+  var a=clOvAcc(from),s=a&&a.surveys.find(function(x){return x.id===sid});
+  if(!s||!box)return;
+  if(box.dataset.s===sid&&box.innerHTML){box.innerHTML='';box.dataset.s='';return}
+  var um={};clOv.users.forEach(function(u){um[u.uid]=u.email});
+  var opts=clOv.accounts.filter(function(x){return x.id!==from}).map(function(x){var n=x.name||x.id,e=um[x.owner]||'';return{id:x.id,t:n+(e&&e!==n?' \u00b7 '+e:'')}})
+    .sort(function(x,y){return x.t.localeCompare(y.t,'da')});
+  box.dataset.s=sid;
+  box.innerHTML='<div class="cl-accbox"><div style="font-size:14px;margin-bottom:8px">Flyt <b>'+esc(s.title||'uden titel')+'</b> og dets '+s.responses+' svar til kontoen:</div>'
+    +'<select aria-label="Kontoen, sp\u00f8rgeskemaet flyttes til" style="width:100%"><option value="">V\u00e6lg konto</option>'
+    +opts.map(function(o){return '<option value="'+esc(o.id)+'">'+esc(o.t)+'</option>'}).join('')+'</select>'
+    +'<div class="fhint" style="margin:8px 0 10px">Svar, billeder og en egen bordkort-skabelon f\u00f8lger med.'+(s.pub?' Adressen og QR-koden virker som f\u00f8r.':'')
+    +' Bidragydere til sp\u00f8rgeskemaet f\u00e5r samme adgang p\u00e5 den nye konto.</div>'
+    +'<div class="pact"><button class="btn btnp" data-a="'+esc(from)+'" data-s="'+esc(sid)+'" onclick="clMove(this)"><i class="fa-solid fa-right-left"></i> Flyt</button>'
+    +'<button class="btn" onclick="var b=this.closest(\'.cl-mv\');b.innerHTML=\'\';b.dataset.s=\'\'">Annull\u00e9r</button></div><div class="cl-mvout"></div></div>';
+}
+async function clMove(btn){
+  var box=btn.closest('.cl-mv'),from=btn.dataset.a,sid=btn.dataset.s,to=box.querySelector('select').value,out=box.querySelector('.cl-mvout');
+  var A=clOvAcc(from),B=clOvAcc(to),s=A&&A.surveys.find(function(x){return x.id===sid});
+  if(!B){out.innerHTML=clErrBox('V\u00e6lg den konto, sp\u00f8rgeskemaet skal flyttes til.');return}
+  if(!s)return;
+  var t=s.title||'uden titel',an=A.name||A.id,bn=B.name||B.id;
+  if(!confirm('Flyt \u201c'+t+'\u201d og dets '+s.responses+' svar fra kontoen \u201c'+an+'\u201d til kontoen \u201c'+bn+'\u201d?\n\n'
+    +(s.pub?'Adressen og QR-koden virker som f\u00f8r. ':'')+'Sp\u00f8rgeskemaet forsvinder fra \u201c'+an+'\u201d. Du kan flytte det tilbage igen.'))return;
+  var l=btn.innerHTML;btn.disabled=true;btn.innerHTML='<i class="fa-solid fa-spinner fa-spin"></i> Flytter...';out.innerHTML='';
+  try{
+    if(clAcc&&(clAcc.id===from||clAcc.id===to)){        // unsaved changes in an open account are saved first
+      while(ghBusy)await sleep(200);
+      if(snap()!==savedSnap&&!(await ghSave()))throw new Error('Dine \u00e6ndringer kunne ikke gemmes f\u00f8rst: '+ghLastErr);
+      var lsv=clAcc.id===from&&surveys.find(function(x){return clDocId(x.id)===sid});
+      if(lsv)t=lsv.schema.title||t;
+    }
+    var r=await clCall('/admin/move',{from:from,to:to,sid:sid});
+    if(!r.ok)throw clErr(r);
+    var j=r.j||{};
+    clOvNote='\u201c'+esc(t)+'\u201d er flyttet til '+esc(bn)+' med '+(j.responses||0)+' svar.'
+      +(j.pages?' Adressen og QR-koden virker som f\u00f8r.':'')
+      +(j.members?' '+j.members+' bidragyder'+(j.members===1?'':'e')+' har f\u00e5et adgang p\u00e5 den nye konto.':'')
+      +(j.invites?' '+j.invites+' invitation'+(j.invites===1?'':'er')+' til sp\u00f8rgeskemaet er trukket tilbage.':'');
+    toast('Sp\u00f8rgeskemaet er flyttet');
+  }catch(e){out.innerHTML=clErrBox(e.message);btn.disabled=false;btn.innerHTML=l;return}
+  try{await clMoved(from,to)}catch(e){}
+  clRenderOverview();
+}
+// after a move: the accounts' invitations and moved surveys, and the open account's surveys and answers
+async function clMoved(from,to){
+  for(var i=0;i<2;i++){
+    var id=[from,to][i],d=await clGet('accounts/'+id);if(!d)continue;
+    clAccs.concat(clAcc?[clAcc]:[]).forEach(function(x){if(x.id===id){x.invites=d.invites;x.moved=d.moved}});
+  }
+  if(clAcc&&(clAcc.id===from||clAcc.id===to)){await ghPull(true);clRenderMembers()}
 }
 async function clDelUser(uid,email){
   if(!confirm('Slet brugeren '+email+'?\n\nPersonen kan ikke l\u00e6ngere logge ind og mister adgangen til alle konti. Sp\u00f8rgeskemaer og svar i personens egen konto bevares og kan stadig \u00e5bnes her.'))return;
@@ -1246,6 +1315,7 @@ openAdmin=async function(){
     +'.cl-accbox{margin:8px 0 4px;padding:12px 14px;border:.5px solid var(--bd2);border-radius:8px;background:var(--bg2)}'
     +'.cl-acc{padding:10px 0;border-bottom:.5px solid var(--bd)}.cl-head{display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:14px;flex-wrap:wrap}'
     +'.cl-sub{font-size:13px;color:var(--t2);line-height:1.7;margin-top:4px}.cl-sub i{width:14px;opacity:.7}'
+    +'.cl-sv{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:2px 0}.cl-sv .btn i{width:auto;opacity:1}'
     +'#cl-acc select{background:transparent;color:inherit;border:.5px solid var(--bdd);border-radius:4px;font:inherit;font-size:11px;padding:2px 4px;margin-top:4px;max-width:100%;width:100%}#cl-acc option{color:#1a1a1a}';
   document.head.appendChild(st);
   var m=/[#&]invite=([A-Za-z0-9]{16,40})/.exec(location.hash);
